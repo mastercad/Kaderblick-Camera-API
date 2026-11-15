@@ -1,6 +1,6 @@
 # Diagnosezustand: V4L2-/MJPEG-Frameverluste
 
-Stand: 11. Oktober 2026 (Europe/Berlin)
+Stand: 15. November 2026 (Europe/Berlin)
 
 Dieses Dokument ist der verbindliche Zwischenstand der Ursachenanalyse. Es
 trennt Messwerte, daraus zulässige Schlussfolgerungen und noch offene Fragen.
@@ -540,10 +540,12 @@ Die beiden Pis sind nicht vollständig gleich installiert:
 
 - Kamera 1 läuft auf Debian 13 (Trixie).
 - Kamera 2 läuft auf Debian 12 (Bookworm).
-- Beide melden zwar `6.12.75+rpt-rpi-2712`, Kernel-Image, Kernelkonfiguration
-  und `uvcvideo`-Modul sind jedoch binär verschieden. Auf Kamera 2 kennt die
-  Paketverwaltung nur ein älteres Kernelpaket; der laufende Kernel wurde damit
-  nicht vollständig aus dem dort registrierten Paketbestand installiert.
+- Beide melden zwar `6.12.75+rpt-rpi-2712`, Kernel-Image und `uvcvideo`-Modul
+  sind durch die unterschiedlichen Distributionsbuilds jedoch binär
+  verschieden. Die ausgewerteten USB-/UVC-Kerneloptionen stimmen überein und
+  beide Module melden dieselbe `srcversion`. Auf Kamera 2 ist das konkrete
+  Bookworm-Kernelpaket `6.12.75` installiert; das Metapaket
+  `linux-image-rpi-2712` verweist dort weiterhin auf `6.12.25`.
 
 Das ist eine reale, zu bereinigende Systemabweichung, aber kein belegter
 Ursachenbeweis: Die UVC-Error-Payloads treten auf beiden unterschiedlichen
@@ -580,4 +582,90 @@ noch einen xHCI-Fehler. Kamera 1 zeigte mit derselben Codeversion keinen
 Fehler. Damit hat die strengere Validierung in diesem Kontrollfenster keine
 regulären Kamera-1-Frames fälschlich verworfen, während der bereits unterhalb
 der Anwendung beginnende Burst auf Kamera 2 unmittelbar reproduziert wurde.
+
+## Vollständiger Frame-Stillstand während einer Aufnahme am 15. November
+
+Auf Kamera 2 (`192.168.178.48`) begann um 10:41:42 Uhr eine Aufnahme. Der
+Sidecar dokumentiert `ended_at` um 11:23:06 Uhr. Die Sitzung wurde damit nach
+rund 41 Minuten 24 Sekunden vom damaligen Watchdog-Verhalten finalisiert. Der
+letzte im Health-Log erfasste V4L2-Puffer kam um 11:22:54 Uhr. Während dieses
+letzten Bursts traten Sequenzsprünge und unvollständige MJPEG-Puffer auf;
+danach wurde der Capture-Deskriptor mindestens zwölf Sekunden lang nicht mehr
+lesebereit.
+
+Der Abschlusszustand enthielt 336 V4L2-Sequenzsprünge mit 1.444 laut Sequenz
+fehlenden Frames und 386 ungültige beziehungsweise unvollständige
+MJPEG-Puffer. Es gab keine Writer-Queue-Drops und keinen Writer-Fehler; die
+maximale Writer-Queue-Tiefe war 4 und die maximale gemessene Schreibdauer
+321,797 ms. Damit ist ein vom Writer gemeldeter Datei- oder Queue-Fehler als
+Auslöser dieses Abbruchs nicht belegt. Belegt ist der vollständige Stillstand
+der V4L2-Frameausgabe.
+
+Der nachfolgende USB-Reset um 11:23:37 Uhr wurde laut Anwendungslog durch den
+Watchdog ausgelöst. Im Kerneljournal existiert vor dem Stillstand keine
+spontane USB-Trennung, keine `uvcvideo`-Meldung `-71` und kein xHCI-Fehler.
+Nicht belegt ist deshalb weiterhin, ob das Gerät beziehungsweise seine Bridge
+keine Bulk-Daten mehr lieferte oder ob ausstehende URBs hostseitig nicht mehr
+abgeschlossen wurden. Der unmittelbar vorherige Burst beschädigter Puffer ist
+eine zeitliche Beobachtung, aber ohne Wiederholung kein Ursachenbeweis.
+
+Nach dem gemeinsamen Neustart hatten beide Systeme bei jeweils rund 197.000
+V4L2-Puffern folgende Anwendungszähler:
+
+| Kamera | Sequenzsprünge | fehlende Frames | ungültige MJPEGs |
+| --- | ---: | ---: | ---: |
+| 1 | 258 | 881 | 266 |
+| 2 | 60 | 186 | 59 |
+
+Kamera 1 hatte in diesem späteren Fenster damit höhere Fehlerzähler, ohne
+vollständig stehenzubleiben. Die Anzahl der üblichen Fehlerbursts ist daher
+für sich kein Beleg für den terminalen Stillstand von Kamera 2.
+
+Die erneute Systemprüfung bestätigte gleiche USB-Topologie,
+`uvcvideo`-Parameter, Autosuspend-Einstellungen, Kernelkonfiguration und
+denselben `uvcvideo`-Quellstand (`srcversion`). Kamera 1 läuft auf Debian 13,
+Kamera 2 auf Debian 12. Kernel-Image und `uvcvideo`-Binärdatei sind dadurch
+weiterhin verschieden. Diese Abweichung ist real, erklärt den einzelnen
+Stillstand aber noch nicht.
+
+Das bisherige Recovery-Verhalten beendete beim Capture-Timeout Writer, Audio
+und Sidecar. Der Capture-Neustart wird deshalb vom Sitzungsende getrennt:
+Timeout-, DQBUF- und QBUF-Fehler lassen die angeforderte Sitzung offen; ein
+USB-/V4L2-Neustart schließt nur den Capture-Pfad. Nach dem ersten wieder
+vollständigen JPEG wird in dieselbe Datei weitergeschrieben. Nur ein
+explizites `STOP` finalisiert die Sitzung. API und Android-Oberfläche
+unterscheiden dabei `recording`, `recovering`, `failed` und `idle`. Diese
+Änderung verhindert den automatischen Sitzungsabbruch, ist aber kein Beleg für
+die noch offene Ursache des Geräte-Stillstands.
+
+Bei zukünftigen Capture-Fehlern werden zusätzlich ein zeitgleicher Snapshot
+und eine sekündliche 60-Sekunden-Zeitreihe der Kernel-UVC-Zähler `frames`,
+`packets`, `empty`, `errors` und `invalid` in das Health-Ereignis geschrieben.
+Damit lässt sich beim nächsten Stillstand unterscheiden, ob der UVC-Treiber
+unmittelbar davor noch Payloads verarbeitet hat. Die Zeitreihe liegt nur als
+kleiner Ringpuffer im RAM und wird ausschließlich bei einem Fehler
+protokolliert; diese Instrumentierung verändert den Stream nicht.
+
+### Kontrollierter Funktionstest des neuen Recovery-Pfads
+
+Nach Deployment wurde auf Kamera 2 eine kurze Testaufnahme gestartet und ein
+USB-Reset absichtlich von außen ausgelöst. Dieser Test bewertet nicht die
+Ursache des ursprünglichen Stillstands, sondern ausschließlich, ob eine
+Capture-Unterbrechung die Sitzung weiterhin beendet.
+
+Unmittelbar nach dem Reset meldete die API `state=recovering`,
+`requested=true` und `active=false`. Der DQBUF-Fehler lautete erwartungsgemäß
+`ENODEV`. Writer, Audio und Sidecar blieben geöffnet. Rund vier Sekunden
+später meldete die API wieder `state=recording`; in derselben MJPEG-Datei
+stiegen `frames_written` von 346 auf 623 und die Dateigröße von 303.578.893
+auf 546.431.740 Byte. Erst der anschließend gesendete explizite Stop-Befehl
+finalisierte die Sitzung. Der Sidecar endete mit `writer_error=null`,
+`capture_error=null` und `writer_queue_drops=0`.
+
+Das Fehlerereignis enthielt wie vorgesehen die vorausgehende UVC-Zeitreihe
+und den aktuellen Snapshot. Ein separates `capture_recovered`-Ereignis
+dokumentierte das erste wieder vollständige JPEG-Frame. Damit ist der neue
+Recovery-Pfad für einen realen USB-Geräteverlust funktional belegt. Eine
+Langzeitwirksamkeit gegen den sporadischen, nicht absichtlich ausgelösten
+Frame-Stillstand ist daraus ausdrücklich noch nicht abzuleiten.
 

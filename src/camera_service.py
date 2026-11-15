@@ -8,6 +8,7 @@ import fcntl
 import struct
 import glob as _glob
 import queue
+from collections import deque
 from datetime import datetime
 import subprocess
 from v4l2_mjpg_stream import V4L2MJPGStreamer
@@ -76,6 +77,8 @@ POWER_CURRENT_SOFT_TEMP_LIMIT = 1 << 3
 POWER_CURRENT_MASK = 0xF
 _power_current_flags = 0
 _power_event_count = 0
+_uvc_stats_history = deque(maxlen=60)
+_uvc_stats_lock = threading.Lock()
 
 
 def _rotate_health_log(path):
@@ -98,10 +101,54 @@ def _append_health_event(path, event):
         log_file.write(json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n")
 
 
+def _read_kernel_uvc_stats() -> dict | None:
+    """Liest die direkt vom UVC-Treiber geführten Payload-Zähler, falls freigegeben."""
+    stats_paths = sorted(_glob.glob("/sys/kernel/debug/usb/uvcvideo/*/stats"))
+    if not stats_paths:
+        return None
+    result = {}
+    try:
+        with open(stats_paths[0], encoding="utf-8") as stats_file:
+            for line in stats_file:
+                key, separator, value = line.partition(":")
+                if not separator or key not in {"frames", "packets", "empty", "errors", "invalid"}:
+                    continue
+                result[key] = int(value.strip().split()[0])
+    except (OSError, ValueError):
+        return None
+    return result or None
+
+
+def _kernel_uvc_history_snapshot() -> list[dict]:
+    with _uvc_stats_lock:
+        return [dict(sample) for sample in _uvc_stats_history]
+
+
+def kernel_uvc_stats_monitor():
+    """Hält eine sekündliche 60-Sekunden-Zeitreihe ohne dauerndes Logwachstum."""
+    while not _health_log_stop.is_set():
+        stats = _read_kernel_uvc_stats()
+        if stats is not None:
+            sample = {
+                "monotonic_ns": time.monotonic_ns(),
+                **stats,
+            }
+            with _uvc_stats_lock:
+                _uvc_stats_history.append(sample)
+        _health_log_stop.wait(1.0)
+
+
 def health_event_callback(event):
     """Queue-only Callback; blockiert weder V4L2-Capture noch den Writer."""
     global _health_log_drop_count, _health_log_event_count, _recording_health_event_count
     queued_event = dict(event)
+    if queued_event.get("severity") == "error":
+        uvc_stats = _read_kernel_uvc_stats()
+        if uvc_stats is not None:
+            queued_event["kernel_uvc_stats"] = uvc_stats
+        uvc_history = _kernel_uvc_history_snapshot()
+        if uvc_history:
+            queued_event["kernel_uvc_history"] = uvc_history
     recording_log = current_health_log_filename
     if recording_log:
         queued_event["recording_health_log"] = os.path.basename(recording_log)
@@ -407,7 +454,7 @@ def _finalize_recording_session(stop_video=True):
 def _restart_capture_thread():
     """Startet nur den Capture-Thread neu (wenn fd noch gültig ist)."""
     logging.warning("[WATCHDOG] Starte Capture-Thread neu ...")
-    streamer.capture_error = None
+    streamer.capture_error = "Kamera-Wiederherstellung läuft; warte auf erstes neues Frame"
     streamer.running = True
     new_thread = threading.Thread(target=streamer._capture_loop, daemon=True)
     streamer.thread = new_thread
@@ -416,12 +463,12 @@ def _restart_capture_thread():
 
 
 def _full_device_restart():
-    """Vollständiger Neustart: USB-Reset → Device warten → öffnen → Thread starten."""
+    """Startet nur das Capture-Gerät neu und lässt die Aufnahmesitzung offen."""
     logging.warning("[WATCHDOG] Vollständiger Device-Neustart (USB-Reset → open → start) ...")
     try:
-        streamer.stop()
+        streamer.stop_capture()
     except Exception as e:
-        logging.warning(f"[WATCHDOG] stop() Fehler (ignoriert): {e}")
+        logging.warning(f"[WATCHDOG] stop_capture() Fehler (ignoriert): {e}")
     if _usb_reset_arducam():
         logging.info("[WATCHDOG] Warte auf Device-Re-Enumeration ...")
         _wait_for_video_device(streamer.device)
@@ -429,7 +476,7 @@ def _full_device_restart():
         logging.warning("[WATCHDOG] USB-Reset nicht möglich – 2s Pause")
         time.sleep(2)
     try:
-        streamer.capture_error = None
+        streamer.capture_error = "Kamera-Wiederherstellung läuft; warte auf erstes neues Frame"
         streamer.open()
         streamer.set_preview_callback(preview_callback_mjpg)
         streamer.start()
@@ -472,7 +519,10 @@ def _maybe_apply_fallback(consecutive_count: int) -> bool:
 def capture_watchdog():
     """Überwacht den Capture-Thread und startet ihn bei Absturz oder anhaltenden Fehlern neu."""
     error_since: float | None = None        # Zeitpunkt seit dem capture_error besteht
-    MAX_ERROR_SECONDS = 30                  # Nach 30s Fehler → vollständiger Device-Neustart
+    # Der Capture-Loop hat zu diesem Zeitpunkt bereits zehn Sekunden ohne Frame
+    # gewartet. Weitere drei Sekunden reichen, um eine spontane Erholung zu
+    # erkennen, ohne bei einem Spiel zusätzliche 30 Sekunden zu verlieren.
+    MAX_ERROR_SECONDS = 3
     consecutive_failed_restarts = 0         # Zählt aufeinanderfolgende Fehlstarts
     while True:
         time.sleep(3)
@@ -483,9 +533,11 @@ def capture_watchdog():
             logging.error("[WATCHDOG] Capture-Thread ist nicht mehr am Leben!")
             error_since = None
             with recording_lock:
-                if streamer.recording or audio_proc is not None:
-                    logging.error("[WATCHDOG] Aufnahme war aktiv – Aufnahme wird als FEHLGESCHLAGEN markiert.")
-                    _finalize_recording_session()
+                if current_meta_filename is not None:
+                    logging.error(
+                        "[WATCHDOG] Aufnahme ist aktiv – Sitzung, Writer und Audio bleiben "
+                        "bis zum expliziten STOP geöffnet."
+                    )
             _maybe_apply_fallback(consecutive_failed_restarts)
             try:
                 _full_device_restart()
@@ -498,16 +550,16 @@ def capture_watchdog():
                 error_since = time.monotonic()
                 logging.warning(f"[WATCHDOG] capture_error seit {time.strftime('%H:%M:%S')}: {streamer.capture_error}")
                 with recording_lock:
-                    if streamer.recording or audio_proc is not None:
-                        _finalize_recording_session()
+                    if current_meta_filename is not None:
+                        logging.error(
+                            "[WATCHDOG] Aufnahme unterbrochen – Sitzung bleibt offen und "
+                            "wird nach Capture-Recovery fortgesetzt."
+                        )
             elif time.monotonic() - error_since >= MAX_ERROR_SECONDS:
                 logging.error(
                     f"[WATCHDOG] Capture-Fehler seit {int(time.monotonic() - error_since)}s – "
                     f"vollständiger Device-Neustart!"
                 )
-                with recording_lock:
-                    if streamer.recording:
-                        streamer.recording = False
                 _maybe_apply_fallback(consecutive_failed_restarts)
                 try:
                     _full_device_restart()
@@ -573,7 +625,7 @@ def handle_commands():
                 logging.info(f"ZMQ empfangen: {msg}")
             if msg == "START":
                 with recording_lock:
-                    if not streamer.recording:
+                    if current_meta_filename is None and not streamer.recording:
                         # Capture-Thread muss laufen und gesund sein
                         if not streamer.thread or not streamer.thread.is_alive():
                             logging.error("START abgelehnt: Capture-Thread läuft nicht! Starte neu...")
@@ -698,7 +750,7 @@ def handle_commands():
                         streamer.start_recording(video_filename, started_at=started_at)
                         logging.info(f"Aufnahme gestartet. Capture-Thread alive: {streamer.thread.is_alive()}")
                     else:
-                        logging.info("Aufnahme läuft bereits.")
+                        logging.info("Aufnahmesitzung läuft bereits oder wird wiederhergestellt.")
                 rep_socket.send_string("OK")
                 logging.info("Antwort gesendet: OK")
 
@@ -715,7 +767,7 @@ def handle_commands():
             elif msg.startswith("SET_RESOLUTION:"):
                 # Format: SET_RESOLUTION:3840x2160:15
                 with recording_lock:
-                    if streamer.recording:
+                    if current_meta_filename is not None or streamer.recording:
                         rep_socket.send_string("ERROR:Aufnahme läuft – erst stoppen")
                         continue
                 try:
@@ -782,12 +834,26 @@ def handle_commands():
                     if streamer.last_frame_time is not None:
                         last_frame_age = round(time.monotonic() - streamer.last_frame_time, 1)
 
-                    # Echter Recording-Status: Flag UND Thread lebt UND kein Fehler
+                    # Eine Sitzung bleibt bis zum expliziten STOP angefordert. Der
+                    # aktive Zustand zeigt getrennt davon, ob gerade Frames fließen.
+                    recording_requested = (
+                        current_meta_filename is not None or bool(streamer.recording)
+                    )
                     actually_recording = (
-                        streamer.recording
+                        recording_requested
+                        and streamer.recording
                         and capture_thread_alive
                         and capture_error is None
+                        and not isinstance(getattr(streamer, "writer_error", None), str)
                     )
+                    if not recording_requested:
+                        recording_state = "idle"
+                    elif isinstance(getattr(streamer, "writer_error", None), str):
+                        recording_state = "failed"
+                    elif actually_recording:
+                        recording_state = "recording"
+                    else:
+                        recording_state = "recovering"
 
                     # Dateigröße prüfen (nur wenn Aufnahme läuft)
                     video_file_bytes = None
@@ -855,6 +921,8 @@ def handle_commands():
 
                     status = {
                         "recording": actually_recording,
+                        "recording_requested": recording_requested,
+                        "recording_state": recording_state,
                         "recording_flag": streamer.recording,
                         "capture_thread_alive": capture_thread_alive,
                         "frames_captured": frames_captured,
@@ -970,6 +1038,14 @@ def main():
     power_monitor_thread.start()
     logging.info("Power-Monitor-Thread gestartet.")
 
+    uvc_stats_thread = threading.Thread(
+        target=kernel_uvc_stats_monitor,
+        name="kernel-uvc-stats-monitor",
+        daemon=True,
+    )
+    uvc_stats_thread.start()
+    logging.info("Kernel-UVC-Statistikmonitor gestartet.")
+
     try:
         while True:
             time.sleep(5)
@@ -984,7 +1060,7 @@ def main():
     except KeyboardInterrupt:
         logging.info("Beende Service...")
         with recording_lock:
-            if streamer.recording or audio_proc is not None:
+            if current_meta_filename is not None or streamer.recording or audio_proc is not None:
                 logging.info("Stoppe laufende Aufnahme beim Beenden.")
                 _finalize_recording_session()
         streamer.stop()

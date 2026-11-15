@@ -65,6 +65,8 @@ def _make_status_json(**kwargs) -> str:
     """Erzeugt einen minimalen STATUS-JSON-String."""
     defaults = {
         "recording": False,
+        "recording_requested": False,
+        "recording_state": "idle",
         "recording_flag": False,
         "capture_thread_alive": True,
         "frames_captured": 100,
@@ -493,6 +495,21 @@ class TestGetStatus:
         _zmq_rep_returns(_make_status_json(recording=True))
         r = client.get("/status")
         assert "recording" in r.json()
+
+    def test_recovering_recording_state_is_exposed(self):
+        _zmq_rep_returns(_make_status_json(
+            recording=False,
+            recording_requested=True,
+            recording_state="recovering",
+            capture_error="Kamera-Wiederherstellung läuft",
+        ))
+        recording = client.get("/status").json()["recording"]
+        assert recording == {
+            "active": False,
+            "requested": True,
+            "state": "recovering",
+            "session_dir": None,
+        }
 
     def test_disk_space_section_present(self):
         _zmq_rep_returns(_make_status_json())

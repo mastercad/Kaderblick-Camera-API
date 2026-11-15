@@ -56,6 +56,17 @@ test("installs the RTC tool and persists trusted time in the hardware clock", ()
   assert.match(preflight, /fake-hwclock save/);
 });
 
+test("grants the camera service read access to kernel UVC diagnostics", () => {
+  const files = path.join(
+    __dirname,
+    "..", "..", "image-builder", "stage-kaderblick", "00-runtime", "files"
+  );
+  const preflight = fs.readFileSync(path.join(files, "kaderblick-boot-preflight"), "utf8");
+
+  assert.match(preflight, /chgrp video \/sys\/kernel\/debug/);
+  assert.match(preflight, /chmod 0710 \/sys\/kernel\/debug/);
+});
+
 test("removes every one-time boot parameter only after successful configuration", () => {
   const installer = fs.readFileSync(path.join(
     __dirname,

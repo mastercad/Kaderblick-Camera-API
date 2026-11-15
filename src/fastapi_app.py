@@ -526,6 +526,8 @@ def set_camera_resolution(req: CameraResolutionRequest):
 def get_status():
     camera_service_running = False
     recording_active = False
+    recording_requested = False
+    recording_state = "idle"
     session_dir = None
     audio_available = False
     camera_details: dict = {}
@@ -537,6 +539,13 @@ def get_status():
                 camera_status = json.loads(req_socket.recv_string())
                 camera_service_running = True
                 recording_active = camera_status.get("recording", False)
+                recording_requested = camera_status.get(
+                    "recording_requested", recording_active
+                )
+                recording_state = camera_status.get(
+                    "recording_state",
+                    "recording" if recording_active else "idle",
+                )
                 session_dir = camera_status.get("session_dir")
                 audio_available = camera_status.get("audio_available", False)
                 camera_details = {
@@ -607,7 +616,12 @@ def get_status():
             "audio_available": audio_available,
             **camera_details,
         },
-        "recording": {"active": recording_active, "session_dir": session_dir},
+        "recording": {
+            "active": recording_active,
+            "requested": recording_requested,
+            "state": recording_state,
+            "session_dir": session_dir,
+        },
         "preview": "available" if stream_available else "unavailable",
         "zmq": {
             "stream_endpoint": "tcp://127.0.0.1:5555",
@@ -675,6 +689,8 @@ def system_info():
     info["camera_health"] = {
         **status.get("camera_service", {}),
         "recording_active": status.get("recording", {}).get("active", False),
+        "recording_requested": status.get("recording", {}).get("requested", False),
+        "recording_state": status.get("recording", {}).get("state", "idle"),
         "recording_session": status.get("recording", {}).get("session_dir"),
     }
 

@@ -444,8 +444,8 @@ class TestCaptureLoopTimeoutLogic:
         assert s.capture_error is not None
         assert "Kein Frame" in s.capture_error
 
-    def test_timeout_stops_recording_after_10(self):
-        """10 Timeouts → Aufnahme wird gestoppt."""
+    def test_timeout_keeps_recording_session_open_after_10(self):
+        """10 Timeouts markieren den Capture-Fehler, beenden aber nicht die Sitzung."""
         s = self._make_streamer_with_mocked_fd()
         s.running = True
         s.recording = True
@@ -462,7 +462,7 @@ class TestCaptureLoopTimeoutLogic:
         with patch.object(real_select, "select", fake_select):
             s._capture_loop()
 
-        assert s.recording is False
+        assert s.recording is True
 
     def test_timeout_below_threshold_no_error(self):
         """Weniger als 10 Timeouts → noch kein Fehler."""

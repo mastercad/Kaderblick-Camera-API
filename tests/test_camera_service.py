@@ -180,6 +180,27 @@ class TestRecordingHealthEvents:
         assert recording_log == "/tmp/aufnahme_test_health.jsonl"
         self.cs._health_event_queue.task_done()
 
+    def test_error_event_contains_kernel_uvc_snapshot(self):
+        self.cs._uvc_stats_history.clear()
+        self.cs._uvc_stats_history.append({"monotonic_ns": 123, "frames": 99})
+        with patch.object(
+            self.cs,
+            "_read_kernel_uvc_stats",
+            return_value={"frames": 100, "errors": 7, "invalid": 2},
+        ):
+            self.cs.health_event_callback({"type": "capture_timeout", "severity": "error"})
+
+        queued_event, _ = self.cs._health_event_queue.get_nowait()
+        assert queued_event["kernel_uvc_stats"] == {
+            "frames": 100,
+            "errors": 7,
+            "invalid": 2,
+        }
+        assert queued_event["kernel_uvc_history"] == [
+            {"monotonic_ns": 123, "frames": 99}
+        ]
+        self.cs._health_event_queue.task_done()
+
 
 # ===========================================================================
 # handle_commands – START
@@ -1312,6 +1333,39 @@ class TestWatchdogSkipsDuringDeviceReset:
             except StopIteration:
                 pass
         mock_restart.assert_called_once()
+
+    def test_watchdog_keeps_recording_session_open_during_restart(self):
+        """Ein Capture-Ausfall darf die Sitzung ohne expliziten STOP nicht finalisieren."""
+        self.cs._device_reset_in_progress = False
+        self.cs.current_meta_filename = "/tmp/aufnahme.json"
+        self.streamer.recording = True
+        self.streamer.thread.is_alive.return_value = False
+        with patch('camera_service.time.sleep', side_effect=[None, StopIteration()]), \
+             patch.object(self.cs, '_full_device_restart'), \
+             patch.object(self.cs, '_maybe_apply_fallback', return_value=False), \
+             patch.object(self.cs, '_finalize_recording_session') as finalize:
+            try:
+                self.cs.capture_watchdog()
+            except StopIteration:
+                pass
+        finalize.assert_not_called()
+        assert self.streamer.recording is True
+
+
+class TestFullDeviceRestartKeepsWriterOpen:
+    def setup_method(self):
+        zmq_mock, _, _, _ = _make_zmq_mock()
+        self.streamer = _make_streamer_mock()
+        self.cs = _load_camera_service(zmq_mock, self.streamer)
+
+    def test_uses_capture_only_stop(self):
+        with patch.object(self.cs, '_usb_reset_arducam', return_value=True), \
+             patch.object(self.cs, '_wait_for_video_device', return_value=True):
+            self.cs._full_device_restart()
+
+        self.streamer.stop_capture.assert_called_once_with()
+        self.streamer.stop.assert_not_called()
+        self.streamer.stop_recording.assert_not_called()
 
 
 # ===========================================================================

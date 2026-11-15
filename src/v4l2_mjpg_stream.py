@@ -151,6 +151,10 @@ class V4L2MJPGStreamer:
     def stop(self):
         if self._writer_thread is not None or self.record_file is not None or self.avi_writer is not None:
             self.stop_recording()
+        self.stop_capture()
+
+    def stop_capture(self):
+        """Stoppt nur V4L2, ohne eine laufende Aufnahmesitzung zu beenden."""
         self.running = False
         if self.thread:
             self.thread.join()
@@ -523,9 +527,10 @@ class V4L2MJPGStreamer:
                     self.capture_error = msg
                     if consecutive_timeouts == MAX_CONSECUTIVE_TIMEOUTS:
                         self._emit_health_event("capture_timeout", msg, severity="error")
-                    if self.recording:
-                        self.recording = False
-                    # Weiterlaufen um Recovery zu ermöglichen, aber Error ist gesetzt
+                    # Die Aufnahmesitzung bleibt absichtlich offen. Der Watchdog
+                    # startet nur das Capture-Gerät neu; Writer und Audio dürfen
+                    # ausschließlich durch einen expliziten STOP beendet werden.
+                    # Weiterlaufen um Recovery zu ermöglichen, aber Error ist gesetzt.
                 continue
             consecutive_timeouts = 0
             buf = v4l2.v4l2_buffer()
@@ -540,7 +545,6 @@ class V4L2MJPGStreamer:
                 print(f"[CAPTURE ERROR] {msg}")
                 self.capture_error = msg
                 self._emit_health_event("dqbuf_error", msg, severity="error")
-                self.recording = False
                 self.running = False
                 break
             mm, length = self.mmaps[buf.index]
@@ -602,9 +606,6 @@ class V4L2MJPGStreamer:
             frame = mm[:buf.bytesused]
             # Frame-Health-Tracking
             self.frames_captured += 1
-            self.last_frame_time = time.monotonic()
-            if self.writer_error is None:
-                self.capture_error = None  # Frame empfangen → kein Capture-Fehler
 
             # Manche Arducam-UVC-Fehlerbursts liefern nach der Kernel-
             # Resynchronisierung einen Puffer ohne gesetztes ERROR-Flag, dessen
@@ -642,6 +643,19 @@ class V4L2MJPGStreamer:
                 continue
 
             frame = normalized_frame
+            self.last_frame_time = time.monotonic()
+            if self.writer_error is None:
+                # Erst ein vollständiges JPEG beendet den Recovery-Zustand. Ein
+                # beliebiger, aber beschädigter V4L2-Puffer darf die Aufnahme
+                # nicht fälschlich wieder als gesund markieren.
+                previous_capture_error = self.capture_error
+                self.capture_error = None
+                if previous_capture_error is not None:
+                    self._emit_health_event(
+                        "capture_recovered",
+                        "Capture liefert wieder vollständige JPEG-Frames",
+                        previous_error=str(previous_capture_error),
+                    )
 
             self._enqueue_record_frame(
                 frame,
@@ -671,6 +685,4 @@ class V4L2MJPGStreamer:
         print(f"[CAPTURE ERROR] {msg}")
         self.capture_error = msg
         self._emit_health_event("qbuf_error", msg, severity="error")
-        with self._recording_state_lock:
-            self.recording = False
         self.running = False
